@@ -515,6 +515,104 @@ def complete(
     return new_pool_status
 
 
+def record_project_success(
+    conn: sqlite3.Connection,
+    account_id: int,
+    claim_token: str,
+    caller_id: str,
+    task_id: str,
+    project_key: str,
+    detail: Optional[str],
+    *,
+    restore_available: bool,
+) -> str:
+    """记录外部确认的项目维度 success。
+
+    用于长任务已过租约、账号不再处于原 claim 上下文时的成功回调。调用方已经通过
+    API Key 与 project_key 表达成功事实，这里只写 success 记录，不再依赖历史 claim。
+    """
+    effective_project_key = str(project_key or "").strip()
+    if not effective_project_key:
+        raise PoolRepositoryError("project_key 不能为空", "project_key_empty")
+
+    row = conn.execute(
+        "SELECT pool_status FROM accounts WHERE id = ?",
+        (account_id,),
+    ).fetchone()
+    if row is None:
+        raise PoolRepositoryError("账号不存在", "account_not_found")
+
+    now_str = _utcnow().isoformat() + "Z"
+    new_pool_status = "available" if restore_available else str(row["pool_status"] or "")
+
+    conn.execute("BEGIN IMMEDIATE")
+    if restore_available:
+        conn.execute(
+            """
+            UPDATE accounts SET
+                pool_status = 'available',
+                claimed_by = NULL,
+                claimed_at = NULL,
+                lease_expires_at = NULL,
+                claim_token = NULL,
+                claimed_project_key = NULL,
+                last_result = 'success',
+                last_result_detail = ?,
+                success_count = success_count + 1,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (detail, now_str, account_id),
+        )
+    else:
+        conn.execute(
+            """
+            UPDATE accounts SET
+                last_result = 'success',
+                last_result_detail = ?,
+                success_count = success_count + 1,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (detail, now_str, account_id),
+        )
+
+    conn.execute(
+        """
+        INSERT INTO account_project_usage (
+            account_id, consumer_key, project_key,
+            first_claimed_at, last_claimed_at,
+            first_success_at, last_success_at, success_count
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+        ON CONFLICT(account_id, consumer_key, project_key)
+        DO UPDATE SET
+            last_success_at = excluded.last_success_at,
+            success_count = account_project_usage.success_count + 1,
+            first_success_at = COALESCE(account_project_usage.first_success_at, excluded.first_success_at)
+        """,
+        (
+            account_id,
+            caller_id,
+            effective_project_key,
+            now_str,
+            now_str,
+            now_str,
+            now_str,
+        ),
+    )
+    conn.execute(
+        """
+        INSERT INTO account_claim_logs
+            (account_id, claim_token, caller_id, task_id, action, result, detail, created_at)
+        VALUES (?, ?, ?, ?, 'complete', 'success', ?, ?)
+        """,
+        (account_id, claim_token, caller_id, task_id, detail, now_str),
+    )
+    conn.execute("COMMIT")
+    return new_pool_status
+
+
 def expire_stale_claims(conn: sqlite3.Connection) -> int:
     now_str = _utcnow().isoformat() + "Z"
     expired = conn.execute(

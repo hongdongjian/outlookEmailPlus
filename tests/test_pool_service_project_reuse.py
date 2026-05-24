@@ -139,6 +139,116 @@ class PoolServiceProjectReuseTests(unittest.TestCase):
 
         self.assertEqual(new_status, "used")
 
+    def test_complete_claim_success_with_project_key_records_available_account_success(self):
+        with self.app.app_context():
+            from outlook_web.db import get_db
+            from outlook_web.services import pool as pool_service
+            from outlook_web.services.pool import PoolServiceError
+
+            db = get_db()
+            db.execute(
+                """
+                INSERT INTO accounts (
+                    email, client_id, refresh_token, status,
+                    account_type, provider, group_id, pool_status, email_domain
+                )
+                VALUES ('svc-late-available@example.com', 'cid', 'rt', 'active',
+                        'outlook', 'outlook', 1, 'available', 'example.com')
+                """
+            )
+            db.commit()
+            account_id = int(
+                db.execute(
+                    "SELECT id FROM accounts WHERE email = 'svc-late-available@example.com'"
+                ).fetchone()["id"]
+            )
+
+            new_status = pool_service.complete_claim(
+                account_id=account_id,
+                claim_token="clm_late_available",
+                caller_id="svc_bot",
+                task_id="late_available_task",
+                result="success",
+                project_key="project_late",
+            )
+            self.assertEqual(new_status, "available")
+
+            usage_row = db.execute(
+                """
+                SELECT success_count, first_success_at, last_success_at
+                FROM account_project_usage
+                WHERE account_id = ?
+                  AND consumer_key = 'svc_bot'
+                  AND project_key = 'project_late'
+                """,
+                (account_id,),
+            ).fetchone()
+            self.assertIsNotNone(usage_row)
+            self.assertEqual(usage_row["success_count"], 1)
+            self.assertIsNotNone(usage_row["first_success_at"])
+            self.assertIsNotNone(usage_row["last_success_at"])
+
+            with self.assertRaises(PoolServiceError) as ctx:
+                pool_service.claim_random(
+                    caller_id="svc_bot",
+                    task_id="same_project_retry",
+                    project_key="project_late",
+                    email_domain="example.com",
+                )
+            self.assertEqual(ctx.exception.error_code, "no_available_account")
+
+            other_project_claim = pool_service.claim_random(
+                caller_id="svc_bot",
+                task_id="different_project_retry",
+                project_key="project_other",
+                email_domain="example.com",
+            )
+            self.assertEqual(other_project_claim["id"], account_id)
+
+    def test_complete_claim_success_with_project_key_does_not_steal_current_claim(self):
+        account_id = self._insert_claimed_account(
+            email="svc-late-currently-claimed@example.com",
+            claim_token="clm_current_owner",
+            claimed_by="other_bot:current_task",
+            claimed_project_key="project_current",
+        )
+
+        with self.app.app_context():
+            from outlook_web.db import get_db
+            from outlook_web.services import pool as pool_service
+
+            db = get_db()
+            new_status = pool_service.complete_claim(
+                account_id=account_id,
+                claim_token="clm_old_late",
+                caller_id="svc_bot",
+                task_id="old_late_task",
+                result="success",
+                project_key="project_late",
+            )
+            self.assertEqual(new_status, "claimed")
+
+            account_row = db.execute(
+                "SELECT pool_status, claim_token, claimed_by FROM accounts WHERE id = ?",
+                (account_id,),
+            ).fetchone()
+            self.assertEqual(account_row["pool_status"], "claimed")
+            self.assertEqual(account_row["claim_token"], "clm_current_owner")
+            self.assertEqual(account_row["claimed_by"], "other_bot:current_task")
+
+            usage_row = db.execute(
+                """
+                SELECT success_count
+                FROM account_project_usage
+                WHERE account_id = ?
+                  AND consumer_key = 'svc_bot'
+                  AND project_key = 'project_late'
+                """,
+                (account_id,),
+            ).fetchone()
+            self.assertIsNotNone(usage_row)
+            self.assertEqual(usage_row["success_count"], 1)
+
     def test_claim_random_blank_project_key_treated_as_old_behavior(self):
         with self.app.app_context():
             from outlook_web.db import get_db

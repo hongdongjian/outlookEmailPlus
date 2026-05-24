@@ -265,6 +265,7 @@ def complete_claim(
     caller_id: str,
     task_id: str,
     result: str,
+    project_key: Optional[str] = None,
     detail: Optional[str] = None,
 ) -> str:
     """
@@ -274,6 +275,7 @@ def complete_claim(
     """
     _validate_caller_id(caller_id)
     _validate_task_id(task_id)
+    project_key = _validate_project_key(project_key)
     if not claim_token or not claim_token.strip():
         raise PoolServiceError("claim_token 不能为空", "claim_token_empty")
     if result not in VALID_RESULTS:
@@ -298,16 +300,39 @@ def complete_claim(
         ).fetchone()
         if row is None:
             raise PoolServiceError("账号不存在", "account_not_found", http_status=400)
+
+        def record_external_project_success(*, restore_available: bool) -> str:
+            try:
+                return pool_repo.record_project_success(
+                    conn,
+                    account_id=account_id,
+                    claim_token=claim_token,
+                    caller_id=caller_id,
+                    task_id=task_id,
+                    project_key=project_key or "",
+                    detail=detail,
+                    restore_available=restore_available,
+                )
+            except pool_repo.PoolRepositoryError as e:
+                status = 400 if e.error_code == "account_not_found" else 500
+                raise PoolServiceError(str(e), e.error_code, http_status=status) from e
+
         if row["pool_status"] != "claimed":
+            if result == "success" and project_key:
+                return record_external_project_success(restore_available=True)
             raise PoolServiceError(
                 f"账号当前状态为 '{row['pool_status']}'，无法 complete",
                 "not_claimed",
                 http_status=409,
             )
         if row["claim_token"] != claim_token:
+            if result == "success" and project_key:
+                return record_external_project_success(restore_available=False)
             raise PoolServiceError("claim_token 不匹配", "token_mismatch", http_status=403)
         expected_claimed_by = f"{caller_id}:{task_id}"
         if row["claimed_by"] != expected_claimed_by:
+            if result == "success" and project_key:
+                return record_external_project_success(restore_available=False)
             raise PoolServiceError(
                 "caller_id 或 task_id 与领取记录不一致",
                 "caller_mismatch",
@@ -316,7 +341,7 @@ def complete_claim(
 
         # 从 claim 上下文读取 claimed_project_key，而非依赖 API 入参
         # 保证 claim-complete 即使未传 project_key 也能正确判定复用路径（TDD §4.1 N-03）
-        claimed_project_key = str(row["claimed_project_key"] or "").strip() or None
+        claimed_project_key = str(row["claimed_project_key"] or project_key or "").strip() or None
         enable_project_reuse = _is_project_reuse_eligible_account(
             provider=row["provider"],
             account_type=row["account_type"],

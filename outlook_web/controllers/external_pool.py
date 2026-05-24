@@ -199,6 +199,7 @@ def api_external_pool_claim_complete():
     claim_token = body.get("claim_token", "")
     caller_id = body.get("caller_id", "")
     task_id = body.get("task_id", "")
+    project_key = body.get("project_key")
     result = body.get("result", "")
     detail = body.get("detail")
 
@@ -218,6 +219,7 @@ def api_external_pool_claim_complete():
             caller_id=caller_id,
             task_id=task_id,
             result=result,
+            project_key=project_key,
             detail=detail,
         )
         _audit(

@@ -546,6 +546,7 @@
           account_id: task.accountId,
           claim_token: task.claimToken,
           caller_id: CALLER_ID,
+          project_key: task.projectKey,
           result: 'success',
         }),
         signal: ctrl.signal,

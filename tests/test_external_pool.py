@@ -23,6 +23,9 @@ class ExternalPoolApiTests(unittest.TestCase):
             db.execute(
                 "DELETE FROM account_claim_logs WHERE account_id IN (SELECT id FROM accounts WHERE email LIKE '%@extpool.test')"
             )
+            db.execute(
+                "DELETE FROM account_project_usage WHERE account_id IN (SELECT id FROM accounts WHERE email LIKE '%@extpool.test')"
+            )
             db.execute("DELETE FROM accounts WHERE email LIKE '%@extpool.test'")
             db.commit()
             settings_repo.set_setting("external_api_key", "")
@@ -362,6 +365,53 @@ class ExternalPoolApiTests(unittest.TestCase):
         self.assertTrue(data.get("success"))
         self.assertEqual(data.get("code"), "OK")
         self.assertEqual(data.get("data", {}).get("pool_status"), "used")
+
+    def test_external_pool_claim_complete_success_with_project_key_accepts_available_account(self):
+        client = self.app.test_client()
+        self._set_external_api_key("abc123")
+        with self.app.app_context():
+            from outlook_web.db import get_db
+            from outlook_web.repositories import settings as settings_repo
+
+            settings_repo.set_setting("pool_external_enabled", "true")
+            account_id = self._insert_pool_account(provider="outlook", pool_status="available")
+
+        complete_resp = client.post(
+            "/api/external/pool/claim-complete",
+            headers=self._auth_headers(),
+            json={
+                "account_id": account_id,
+                "claim_token": "clm_late_external",
+                "caller_id": "ext-worker-01",
+                "task_id": "task-ext-late-complete",
+                "project_key": "project-late",
+                "result": "success",
+                "detail": "late done",
+            },
+        )
+
+        self.assertEqual(complete_resp.status_code, 200)
+        data = complete_resp.get_json()
+        self.assertTrue(data.get("success"))
+        self.assertEqual(data.get("code"), "OK")
+        self.assertEqual(data.get("data", {}).get("pool_status"), "available")
+
+        with self.app.app_context():
+            from outlook_web.db import get_db
+
+            db = get_db()
+            row = db.execute(
+                """
+                SELECT success_count
+                FROM account_project_usage
+                WHERE account_id = ?
+                  AND consumer_key = 'ext-worker-01'
+                  AND project_key = 'project-late'
+                """,
+                (account_id,),
+            ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["success_count"], 1)
 
     def test_external_pool_stats_success(self):
         client = self.app.test_client()
